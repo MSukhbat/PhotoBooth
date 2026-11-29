@@ -9,6 +9,73 @@ let generation = 0;
 let sessionId = "";
 let cameraId = "";
 
+
+let sensorEnabled = false;
+let sensorTimer = null;
+let sensorPingTimer = null;
+let lastMotionAt = 0;
+let latestAcceleration = null;
+let latestRotation = null;
+let latestOrientation = null;
+let latestRttMs = null;
+function motionEvent(event) {
+  const acceleration = event.accelerationIncludingGravity || event.acceleration;
+  if (acceleration) latestAcceleration = { x: acceleration.x, y: acceleration.y, z: acceleration.z };
+  if (event.rotationRate) latestRotation = {
+    alpha: event.rotationRate.alpha, beta: event.rotationRate.beta, gamma: event.rotationRate.gamma
+  };
+  lastMotionAt = Date.now();
+}
+function orientationEvent(event) {
+  latestOrientation = {alpha:event.alpha, beta:event.beta, gamma:event.gamma};
+  lastMotionAt = Date.now();
+}
+function stopSensors() {
+  clearInterval(sensorTimer); clearInterval(sensorPingTimer);
+  sensorTimer = null; sensorPingTimer = null; sensorEnabled = false;
+  window.removeEventListener("devicemotion", motionEvent);
+  window.removeEventListener("deviceorientation", orientationEvent);
+  $("enableSensors").disabled = true;
+  $("sensorStatus").textContent = "Sensor streaming stopped";
+}
+async function enableSensors() {
+  if (!joined || sensorEnabled) return;
+  $("enableSensors").disabled = true;
+  try {
+    // iOS: request both permissions synchronously from the button gesture.
+    const requests = [];
+    if (typeof DeviceMotionEvent !== "undefined" && typeof DeviceMotionEvent.requestPermission === "function")
+      requests.push(DeviceMotionEvent.requestPermission());
+    if (typeof DeviceOrientationEvent !== "undefined" && typeof DeviceOrientationEvent.requestPermission === "function")
+      requests.push(DeviceOrientationEvent.requestPermission());
+    const decisions = await Promise.all(requests);
+    if (decisions.some(p => p !== "granted")) throw Error("Motion sensor permission denied");
+    if (!joined) return;
+    sensorEnabled = true;
+    window.addEventListener("devicemotion", motionEvent);
+    window.addEventListener("deviceorientation", orientationEvent);
+    sensorTimer = setInterval(() => {
+      if (!joined || socket?.readyState !== WebSocket.OPEN) return;
+      if (Date.now() - lastMotionAt > 3000) {
+        $("sensorStatus").textContent = "Waiting for motion/orientation sensor events...";
+        return;
+      }
+      send({
+        type:"SENSOR_DATA", timestamp:Date.now(), acceleration:latestAcceleration,
+        rotation:latestRotation, orientation:latestOrientation, rttMs:latestRttMs
+      });
+      $("sensorStatus").textContent = "LIVE • Sending sensor data (10 Hz)" +
+        (latestRttMs === null ? "" : " • RTT " + latestRttMs + " ms");
+    }, 100);
+    sensorPingTimer = setInterval(() => send({ type:"SENSOR_PING", sentAt:Date.now() }), 3000);
+    send({ type:"SENSOR_PING", sentAt:Date.now() });
+  } catch (error) {
+    $("enableSensors").disabled = false;
+    $("sensorStatus").textContent = "Sensor error: " + error.message;
+  }
+}
+$("enableSensors").addEventListener("click", enableSensors);
+
 const query = new URLSearchParams(location.search);
 $("session").value = query.get("sessionId") || "";
 if (/^CAM[1-8]$/.test(query.get("cameraId") || ""))
@@ -30,6 +97,7 @@ function ready() {
   status(`${cameraId} READY — Controller командыг хүлээж байна`, "ready");
 }
 function stop() {
+  stopSensors();
   generation++;
   joined = false;
   capturing = false;
@@ -147,8 +215,11 @@ async function start() {
       }
       if (msg.type === "JOINED") {
         joined = true;
+        $("enableSensors").disabled = false;
         ready();
       }
+      if (msg.type === "SENSOR_PONG" && Number.isFinite(msg.sentAt))
+        latestRttMs = Math.max(0, Date.now() - msg.sentAt);
       if (msg.type === "CAPTURE") await capture(msg, token);
       if (msg.type === "STATUS" && joined && !msg.busy && !capturing) {
         const me = msg.cameras?.find((c) => c.cameraId === cameraId);
@@ -164,6 +235,7 @@ async function start() {
     ws.onclose = () => {
       if (token === generation) {
         joined = false;
+        stopSensors();
         status("Connection closed — Reconnect дарна уу", "error");
         $("connect").disabled = false;
       }
