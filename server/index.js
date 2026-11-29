@@ -338,6 +338,9 @@ function sensorSummary(sessionId) {
     motionMagnitude: state.motionMagnitude,
     orientation: state.orientation,
     rttMs: state.rttMs,
+    cameraPositionChanged: state.cameraPositionChanged,
+    tiltDeltaDeg: state.tiltDeltaDeg,
+    baselineOrientation: state.baselineOrientation,
   })) : [];
   const now = Date.now();
   const active = devices.filter(device => now - device.lastSeen < 5000);
@@ -348,6 +351,7 @@ function sensorSummary(sessionId) {
     activeDevices: active.length,
     movingDevices: active.filter(d => d.moving === true).length,
     stableDevices: active.filter(d => d.moving === false).length,
+    positionChangedDevices: active.filter(d => d.cameraPositionChanged === true).length,
     averageRttMs: rtts.length ? Math.round(rtts.reduce((a,b)=>a+b,0)/rtts.length) : null,
     devices,
     updatedAt: new Date().toISOString(),
@@ -378,12 +382,20 @@ function storeSensor(sessionId, cameraId, payload) {
     : (magnitude !== null && Math.abs(magnitude - 9.81) > 1.5)
       || (rotationMagnitude !== null && rotationMagnitude > 20);
   const rttMs = numberOrNull(payload.rttMs);
+  const baselineOrientation = payload.baselineOrientation
+    ? sanitizeAxes(payload.baselineOrientation, ["alpha","beta","gamma"]) : null;
+  const tiltDeltaDeg = numberOrNull(payload.tiltDeltaDeg);
+  const cameraPositionChanged = typeof payload.cameraPositionChanged === "boolean"
+    ? payload.cameraPositionChanged : null;
   const sample = {
     sessionId, cameraId, timestamp: receivedAt,
     deviceTimestamp: numberOrNull(payload.timestamp),
     acceleration, rotation, orientation,
     motionMagnitude: magnitude === null ? null : Number(magnitude.toFixed(2)),
     moving, rttMs: rttMs === null || rttMs < 0 ? null : Math.round(rttMs),
+    baselineOrientation,
+    tiltDeltaDeg: tiltDeltaDeg === null || tiltDeltaDeg < 0 ? null : Math.round(tiltDeltaDeg * 10) / 10,
+    cameraPositionChanged,
   };
   let recent = recentSensors.get(sessionId);
   if (!recent) { recent = []; recentSensors.set(sessionId, recent); }
@@ -395,6 +407,9 @@ function storeSensor(sessionId, cameraId, payload) {
   stats.set(cameraId, {
     samples: (prev?.samples || 0) + 1, lastSeen: receivedAt, moving,
     motionMagnitude: sample.motionMagnitude, orientation, rttMs: sample.rttMs,
+    baselineOrientation: sample.baselineOrientation,
+    tiltDeltaDeg: sample.tiltDeltaDeg,
+    cameraPositionChanged: sample.cameraPositionChanged,
   });
   persistSensor(sample);
 }
@@ -432,7 +447,8 @@ app.get("/api/sensors/export", (req, res) => {
   res.setHeader("Content-Disposition", 'attachment; filename="sensors-' + sessionId + '.' + format + '"');
   res.setHeader("Cache-Control", "no-store");
   if (format === "json") return res.json(records);
-  const cols = ["sessionId","cameraId","timestamp","deviceTimestamp","motionMagnitude","moving","rttMs",
+  const cols = ["sessionId","cameraId","timestamp","deviceTimestamp","motionMagnitude","moving","rttMs","tiltDeltaDeg","cameraPositionChanged",
+    "baselineOrientation.beta","baselineOrientation.gamma",
     "acceleration.x","acceleration.y","acceleration.z","rotation.alpha","rotation.beta","rotation.gamma",
     "orientation.alpha","orientation.beta","orientation.gamma"];
   function cell(record, key) {

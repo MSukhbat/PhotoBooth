@@ -18,6 +18,64 @@ let latestAcceleration = null;
 let latestRotation = null;
 let latestOrientation = null;
 let latestRttMs = null;
+// Save the phone's intentional mounted orientation, not an absolute GPS coordinate.
+// beta/gamma are relative tilt angles (degrees), so this detects tilt, not translation.
+let orientationBaseline = null;
+let cameraPositionChanged = null;
+let tiltDeltaDeg = null;
+let positionChangedStreak = 0;
+let positionStableStreak = 0;
+const POSITION_ALERT_DEG = 12;
+const POSITION_RECOVER_DEG = 7;
+function validAngle(x) { return typeof x === "number" && Number.isFinite(x); }
+function calibratePosition() {
+  const o = latestOrientation;
+  if (!sensorEnabled || !validAngle(o?.beta) || !validAngle(o?.gamma))
+    return ($("positionStatus").textContent = "Orientation data байхгүй байна. Утсаа босоогоор байрлуулаад дахин оролдоно уу.");
+  orientationBaseline = { alpha: o.alpha, beta: o.beta, gamma: o.gamma };
+  cameraPositionChanged = false;
+  tiltDeltaDeg = 0;
+  positionChangedStreak = 0;
+  positionStableStreak = 0;
+  renderPositionStatus();
+}
+function renderPositionStatus() {
+  if (!orientationBaseline) {
+    $("positionStatus").textContent = "Утсаа зориулалтын байрлалд тавиад Set Initial Position дар.";
+  } else if (tiltDeltaDeg === null) {
+    $("positionStatus").textContent = "Orientation unavailable";
+  } else {
+    $("positionStatus").textContent = cameraPositionChanged
+      ? `⚠ CAMERA POSITION CHANGED — ${tiltDeltaDeg.toFixed(1)}° (baseline-ээс)`
+      : `✓ POSITION OK — ${tiltDeltaDeg.toFixed(1)}° (baseline-ээс)`;
+  }
+  $("positionStatus").style.color = cameraPositionChanged ? "#ffbd79" : "#7ee5bb";
+}
+function evaluatePosition() {
+  const o = latestOrientation;
+  if (!orientationBaseline || !validAngle(o?.beta) || !validAngle(o?.gamma)) {
+    tiltDeltaDeg = null;
+    cameraPositionChanged = null;
+    return;
+  }
+  // Angular difference in the mounted phone's tilt; alpha/compass drifts on iOS.
+  const betaDiff = Math.abs(o.beta - orientationBaseline.beta);
+  const gammaDiff = Math.abs(o.gamma - orientationBaseline.gamma);
+  tiltDeltaDeg = Math.max(betaDiff, gammaDiff);
+  if (tiltDeltaDeg >= POSITION_ALERT_DEG) {
+    positionChangedStreak++;
+    positionStableStreak = 0;
+    if (positionChangedStreak >= 8) cameraPositionChanged = true;
+  } else if (tiltDeltaDeg <= POSITION_RECOVER_DEG) {
+    positionStableStreak++;
+    positionChangedStreak = 0;
+    if (positionStableStreak >= 8) cameraPositionChanged = false;
+  } else {
+    positionChangedStreak = 0;
+    positionStableStreak = 0;
+  }
+}
+$("calibratePosition").addEventListener("click", calibratePosition);
 function motionEvent(event) {
   const acceleration = event.accelerationIncludingGravity || event.acceleration;
   if (acceleration) latestAcceleration = { x: acceleration.x, y: acceleration.y, z: acceleration.z };
@@ -33,6 +91,10 @@ function orientationEvent(event) {
 function stopSensors() {
   clearInterval(sensorTimer); clearInterval(sensorPingTimer);
   sensorTimer = null; sensorPingTimer = null; sensorEnabled = false;
+  $("calibratePosition").disabled = true;
+  orientationBaseline = null; cameraPositionChanged = null; tiltDeltaDeg = null;
+  positionChangedStreak = 0; positionStableStreak = 0;
+  renderPositionStatus();
   window.removeEventListener("devicemotion", motionEvent);
   window.removeEventListener("deviceorientation", orientationEvent);
   $("enableSensors").disabled = true;
@@ -52,6 +114,8 @@ async function enableSensors() {
     if (decisions.some(p => p !== "granted")) throw Error("Motion sensor permission denied");
     if (!joined) return;
     sensorEnabled = true;
+    $("calibratePosition").disabled = false;
+    renderPositionStatus();
     window.addEventListener("devicemotion", motionEvent);
     window.addEventListener("deviceorientation", orientationEvent);
     sensorTimer = setInterval(() => {
@@ -60,9 +124,13 @@ async function enableSensors() {
         $("sensorStatus").textContent = "Waiting for motion/orientation sensor events...";
         return;
       }
+      evaluatePosition();
+      renderPositionStatus();
       send({
         type:"SENSOR_DATA", timestamp:Date.now(), acceleration:latestAcceleration,
-        rotation:latestRotation, orientation:latestOrientation, rttMs:latestRttMs
+        rotation:latestRotation, orientation:latestOrientation, rttMs:latestRttMs,
+        baselineOrientation: orientationBaseline,
+        tiltDeltaDeg, cameraPositionChanged
       });
       $("sensorStatus").textContent = "LIVE • Sending sensor data (10 Hz)" +
         (latestRttMs === null ? "" : " • RTT " + latestRttMs + " ms");
