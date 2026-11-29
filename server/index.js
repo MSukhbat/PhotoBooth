@@ -310,6 +310,145 @@ app.post("/upload", upload.single("photo"), (req, res) => {
     finishCapture(session);
   }
 });
+
+// Sensor telemetry is transmitted over the existing authenticated-by-session WebSocket.
+// Render's filesystem is ephemeral; export sensor logs before redeploying/restarting.
+const sensorLogFile = path.join(dataDir, "sensors.ndjson");
+const sensorPreviousLogFile = path.join(dataDir, "sensors.previous.ndjson");
+const MAX_SENSOR_LOG_BYTES = 8 * 1024 * 1024;
+const recentSensors = new Map(); // sessionId -> latest 2000 samples
+const sensorStats = new Map(); // sessionId -> Map(cameraId -> statistics)
+
+function numberOrNull(value) {
+  return typeof value === "number" && Number.isFinite(value) && Math.abs(value) < 100000
+    ? value : null;
+}
+function sanitizeAxes(obj, keys) {
+  const result = {};
+  for (const key of keys) result[key] = numberOrNull(obj?.[key]);
+  return result;
+}
+function sensorSummary(sessionId) {
+  const stats = sensorStats.get(sessionId);
+  const devices = stats ? Array.from(stats.entries()).map(([cameraId, state]) => ({
+    cameraId,
+    samples: state.samples,
+    lastSeen: state.lastSeen,
+    moving: state.moving,
+    motionMagnitude: state.motionMagnitude,
+    orientation: state.orientation,
+    rttMs: state.rttMs,
+  })) : [];
+  const now = Date.now();
+  const active = devices.filter(device => now - device.lastSeen < 5000);
+  const rtts = active.map(device => device.rttMs).filter(Number.isFinite);
+  return {
+    type: "SENSOR_AGGREGATION", sessionId,
+    totalSamples: devices.reduce((sum, d) => sum + d.samples, 0),
+    activeDevices: active.length,
+    movingDevices: active.filter(d => d.moving === true).length,
+    stableDevices: active.filter(d => d.moving === false).length,
+    averageRttMs: rtts.length ? Math.round(rtts.reduce((a,b)=>a+b,0)/rtts.length) : null,
+    devices,
+    updatedAt: new Date().toISOString(),
+  };
+}
+function persistSensor(record) {
+  try {
+    const size = fs.existsSync(sensorLogFile) ? fs.statSync(sensorLogFile).size : 0;
+    if (size > MAX_SENSOR_LOG_BYTES) {
+      fs.rmSync(sensorPreviousLogFile, { force: true });
+      fs.renameSync(sensorLogFile, sensorPreviousLogFile);
+    }
+    fs.appendFileSync(sensorLogFile, JSON.stringify(record) + "\n");
+  } catch (error) {
+    console.error("Sensor log write failed:", error.message);
+  }
+}
+function storeSensor(sessionId, cameraId, payload) {
+  const receivedAt = Date.now();
+  const acceleration = sanitizeAxes(payload.acceleration, ["x","y","z"]);
+  const rotation = sanitizeAxes(payload.rotation, ["alpha","beta","gamma"]);
+  const orientation = sanitizeAxes(payload.orientation, ["alpha","beta","gamma"]);
+  const magnitude = Object.values(acceleration).every(Number.isFinite)
+    ? Math.hypot(acceleration.x, acceleration.y, acceleration.z) : null;
+  const rotationMagnitude = Object.values(rotation).every(Number.isFinite)
+    ? Math.hypot(rotation.alpha, rotation.beta, rotation.gamma) : null;
+  const moving = magnitude === null && rotationMagnitude === null ? null
+    : (magnitude !== null && Math.abs(magnitude - 9.81) > 1.5)
+      || (rotationMagnitude !== null && rotationMagnitude > 20);
+  const rttMs = numberOrNull(payload.rttMs);
+  const sample = {
+    sessionId, cameraId, timestamp: receivedAt,
+    deviceTimestamp: numberOrNull(payload.timestamp),
+    acceleration, rotation, orientation,
+    motionMagnitude: magnitude === null ? null : Number(magnitude.toFixed(2)),
+    moving, rttMs: rttMs === null || rttMs < 0 ? null : Math.round(rttMs),
+  };
+  let recent = recentSensors.get(sessionId);
+  if (!recent) { recent = []; recentSensors.set(sessionId, recent); }
+  recent.push(sample);
+  if (recent.length > 2000) recent.shift();
+  let stats = sensorStats.get(sessionId);
+  if (!stats) { stats = new Map(); sensorStats.set(sessionId, stats); }
+  const prev = stats.get(cameraId);
+  stats.set(cameraId, {
+    samples: (prev?.samples || 0) + 1, lastSeen: receivedAt, moving,
+    motionMagnitude: sample.motionMagnitude, orientation, rttMs: sample.rttMs,
+  });
+  persistSensor(sample);
+}
+function readSensorRecords(sessionId) {
+  const results = [];
+  for (const file of [sensorPreviousLogFile, sensorLogFile]) {
+    if (!fs.existsSync(file)) continue;
+    const lines = fs.readFileSync(file, "utf8").split("\n");
+    for (const line of lines) {
+      if (!line) continue;
+      try {
+        const record = JSON.parse(line);
+        if (record.sessionId === sessionId) results.push(record);
+      } catch { /* skip incomplete line */ }
+    }
+  }
+  return results;
+}
+app.get("/api/aggregation", (req, res) => {
+  const sessionId = String(req.query.sessionId || "");
+  if (!sessionId) return res.status(400).json({error:"sessionId required"});
+  res.json(sensorSummary(sessionId));
+});
+app.get("/api/sensors", (req, res) => {
+  const sessionId = String(req.query.sessionId || "");
+  if (!sessionId) return res.status(400).json({error:"sessionId required"});
+  res.json(recentSensors.get(sessionId) || []);
+});
+app.get("/api/sensors/export", (req, res) => {
+  const sessionId = String(req.query.sessionId || "");
+  if (!sessionId || !/^[a-zA-Z0-9-]{1,100}$/.test(sessionId))
+    return res.status(400).json({error:"Valid sessionId required"});
+  const records = readSensorRecords(sessionId);
+  const format = req.query.format === "csv" ? "csv" : "json";
+  res.setHeader("Content-Disposition", 'attachment; filename="sensors-' + sessionId + '.' + format + '"');
+  res.setHeader("Cache-Control", "no-store");
+  if (format === "json") return res.json(records);
+  const cols = ["sessionId","cameraId","timestamp","deviceTimestamp","motionMagnitude","moving","rttMs",
+    "acceleration.x","acceleration.y","acceleration.z","rotation.alpha","rotation.beta","rotation.gamma",
+    "orientation.alpha","orientation.beta","orientation.gamma"];
+  function cell(record, key) {
+    const val = key.split(".").reduce((obj, part) => obj?.[part], record);
+    const str = val === null || val === undefined ? "" : String(val);
+    return '"' + str.replace(/"/g, '""') + '"';
+  }
+  res.type("text/csv; charset=utf-8");
+  res.send([cols.join(","), ...records.map(record => cols.map(key => cell(record,key)).join(","))].join("\n"));
+});
+setInterval(() => {
+  for (const sessionId of sensorStats.keys()) {
+    if (sessions.has(sessionId)) broadcast(sessionId, sensorSummary(sessionId));
+  }
+}, 1000).unref();
+
 // WebSocket
 
 wss.on("connection", (ws) => {
@@ -405,6 +544,20 @@ wss.on("connection", (ws) => {
     const session = sessions.get(client.sessionId);
 
     if (!session) return;
+    // Sensor packets from camera only (max 10Hz per camera, scoped to JOINed session).
+    if (msg.type === "SENSOR_PING" && client.role === "camera") {
+      if (Number.isFinite(msg.sentAt)) send(ws, { type: "SENSOR_PONG", sentAt: msg.sentAt });
+      return;
+    }
+    if (msg.type === "SENSOR_DATA" && client.role === "camera") {
+      if (raw.length > 8192) return;
+      const now = Date.now();
+      if (now - (client.lastSensorAt || 0) < 90) return;
+      client.lastSensorAt = now;
+      if (msg.acceleration && typeof msg.acceleration !== "object") return;
+      storeSensor(client.sessionId, client.cameraId, msg);
+      return;
+    }
     // Утас бэлэн
 
     if (msg.type === "CAMERA_READY" && client.role === "camera") {
@@ -482,7 +635,7 @@ wss.on("connection", (ws) => {
         });
       }
       if (
-        session.mode === "hybrid" &&
+        session.mode === "hybrid" && session.realCount < 8 &&
         !fs.existsSync(path.join(__dirname, "test-photo.jpg"))
       ) {
         return send(ws, {
@@ -542,6 +695,15 @@ wss.on("connection", (ws) => {
 
         expected: job.expected.size,
       });
+
+      if (session.mode === "hybrid" && session.realCount < 8) {
+        try {
+          saveVirtualPhotos(session, job);
+        } catch (error) {
+          finishCapture(session, "Virtual photo generation failed: " + error.message);
+          return;
+        }
+      }
 
       sendStatus(session.id);
 

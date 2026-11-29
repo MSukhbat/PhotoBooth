@@ -48,6 +48,12 @@
         <p id="details" class="muted">
           Зураг авах командыг Controller-оос хүлээн авна.
         </p>
+        <div style="margin:12px 0;padding:12px;border:1px solid #54607a;border-radius:10px">
+          <strong>Device Sensor Streaming</strong>
+          <p class="muted">Camera холбосны дараа товчийг дарж iPhone Motion & Orientation permission өгнө.</p>
+          <button id="enableSensors" disabled type="button">Enable Motion Sensors</button>
+          <p id="sensorStatus" class="muted" aria-live="polite">Connect camera to enable sensors</p>
+        </div>
         <button id="disconnect" disabled>Disconnect</button>
       </div>
       <canvas id="canvas" hidden></canvas>
